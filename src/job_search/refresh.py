@@ -6,7 +6,8 @@ published in the last WINDOW_DAYS. Each run:
 
 1. reads the current bundle from the store (`job_search.app.store`);
 2. crawls the feed, newest first, until a whole page is already known, the
-   postings are older than the window, or it runs out of pages or time;
+   postings are older than the window, or it reaches its page, posting or time
+   limit;
 3. normalises the new postings with the latest ECB rates and keeps English
    ones, as `job_search.normalise` does for snapshots;
 4. embeds only the new jobs (~835 tokens each, $0.02 per million tokens);
@@ -14,8 +15,10 @@ published in the last WINDOW_DAYS. Each run:
 6. checks the result, writes it as a new version and moves the pointer;
    older versions beyond KEEP_VERSIONS are deleted.
 
-A run that stops early (pages or time) leaves a gap in the window that ages
-out; it never serves a broken bundle. The OpenAI key comes from
+A run that stops early (pages, postings or time) leaves a gap in the window
+that ages out; it never serves a broken bundle. The posting limit keeps a burst
+of new postings from running past Lambda's 15 minutes, where nothing is
+published and every later run has a larger backlog. The OpenAI key comes from
 OPENAI_API_KEY, or from the SSM parameter named in OPENAI_KEY_PARAM on Lambda.
 
     uv run python -m job_search.refresh --bucket jobs-kasra-page-artifacts-<account>
@@ -52,6 +55,7 @@ from job_search.systems.embeddings import MAX_CHARS, PRICE_PER_MILLION, embed
 WINDOW_DAYS = 7
 MAX_PAGES = 500  # 10,000 postings, about two days of the feed
 CRAWL_SECONDS = 600  # Lambda stops a run at 15 minutes; leave time for the rest
+MAX_NEW = 3000  # a run with ~3,000 new postings took 7 minutes on Lambda
 KEEP_VERSIONS = 4
 MIN_JOBS = 1000
 MIN_SHARE_OF_PREVIOUS = 0.5
@@ -63,6 +67,7 @@ def crawl_new(
     cutoff: dt.datetime,
     *,
     max_pages: int = MAX_PAGES,
+    max_new: int = MAX_NEW,
     seconds: float = CRAWL_SECONDS,
     delay: float = 1.0,
     sleep: Callable[[float], None] = time.sleep,
@@ -75,6 +80,9 @@ def crawl_new(
     while True:
         if pages >= max_pages:
             stopped = "max_pages"
+            break
+        if len(jobs) >= max_new:
+            stopped = "max_new"
             break
         if clock() >= deadline:
             stopped = "time"
@@ -90,6 +98,8 @@ def crawl_new(
                 continue
             seen.add(guid)
             jobs.append(job)
+            if len(jobs) >= max_new:
+                break
         cursor = page.get("nextCursor")
         if not batch or not cursor:
             stopped = "end_of_feed"
@@ -146,6 +156,7 @@ def refresh(
     work_dir: Path,
     window_days: int = WINDOW_DAYS,
     max_pages: int = MAX_PAGES,
+    max_new: int = MAX_NEW,
     seconds: float = CRAWL_SECONDS,
     min_jobs: int = MIN_JOBS,
     keep_versions: int = KEEP_VERSIONS,
@@ -158,7 +169,8 @@ def refresh(
     else:
         jobs, texts, vectors = [], [], np.zeros((0, 0), dtype=np.float16)
 
-    raw, crawled = crawl_new(get_page, {j["id"] for j in jobs}, cutoff, max_pages=max_pages, seconds=seconds)
+    raw, crawled = crawl_new(get_page, {j["id"] for j in jobs}, cutoff, max_pages=max_pages,
+                              max_new=max_new, seconds=seconds)
     rates_day, per_eur = rates(now.date().isoformat())
     new, skipped = normalise_new(raw, per_eur, detect)
     new_vectors, tokens = embed_texts([job_text(j)[:MAX_CHARS] for j in new]) if new else (None, 0)
@@ -167,7 +179,10 @@ def refresh(
     rows += list(zip(jobs, texts, vectors))
     kept = sorted((r for r in rows if in_window(r[0], now, cutoff)),
                   key=lambda r: r[0]["published_at"], reverse=True)
-    check(len(kept), len(jobs), min_jobs)
+    # Compare with the previous jobs still in the window, so a run after a long
+    # outage can start the window again from new postings.
+    recent = sum(1 for j in jobs if j.get("published_at") and dt.datetime.fromisoformat(j["published_at"]) >= cutoff)
+    check(len(kept), recent, min_jobs)
 
     version = now.strftime("%Y%m%dT%H%M%SZ")
     updated_at = now.isoformat(timespec="seconds")
@@ -222,6 +237,7 @@ def main(argv: list[str] | None = None) -> None:
     where.add_argument("--dir", type=Path, help="local folder instead of S3")
     parser.add_argument("--window-days", type=int, default=WINDOW_DAYS)
     parser.add_argument("--max-pages", type=int, default=MAX_PAGES)
+    parser.add_argument("--max-new", type=int, default=MAX_NEW, help="new postings per run")
     parser.add_argument("--crawl-minutes", type=float, default=CRAWL_SECONDS / 60)
     parser.add_argument("--min-jobs", type=int, default=MIN_JOBS)
     args = parser.parse_args(argv)
@@ -233,7 +249,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         target = store.DirStore(args.dir)
     summary = run(target, window_days=args.window_days, max_pages=args.max_pages,
-                  seconds=args.crawl_minutes * 60, min_jobs=args.min_jobs)
+                  max_new=args.max_new, seconds=args.crawl_minutes * 60, min_jobs=args.min_jobs)
     print(json.dumps(summary, indent=2))
 
 

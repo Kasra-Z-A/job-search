@@ -71,6 +71,13 @@ def test_crawl_respects_page_and_time_limits():
     assert info == {"pages": 2, "stopped_because": "time"}
 
 
+def test_crawl_stops_at_the_posting_limit():
+    postings = [posting(str(i), 0.01 * i) for i in range(20)]
+    jobs, info = crawl(Feed(postings), max_new=5)
+    assert [j["guid"] for j in jobs] == ["0", "1", "2", "3", "4"]
+    assert info == {"pages": 3, "stopped_because": "max_new"}
+
+
 def test_in_window_drops_old_and_expired_jobs():
     cutoff = NOW - dt.timedelta(days=7)
     iso = lambda days_ago: (NOW - dt.timedelta(days=days_ago)).isoformat()  # noqa: E731
@@ -135,13 +142,24 @@ def test_refresh_drops_jobs_that_left_the_window(tmp_path):
 
 def test_failed_check_keeps_the_old_bundle_live(tmp_path):
     target = store.DirStore(tmp_path / "store")
-    run(target, Feed([posting(g, 1) for g in "abcd"]), tmp=tmp_path / "w1")
+    soon = {"expiryDate": ts(-0.5)}
+    run(target, Feed([posting("a", 1), posting("b", 1, **soon), posting("c", 1, **soon), posting("d", 1, **soon)]),
+        tmp=tmp_path / "w1")
     before = store.current(target)
-    # A day later only two of the four jobs are left: below half, so refused.
+    # A day later three of the four jobs in the window have expired: below half, so refused.
     with pytest.raises(ValueError):
         refresh(target, Feed([posting("a", 1)]), fake_embed, lambda d: ("d", {"EUR": 1.0, "USD": 1.1}),
-                now=NOW + dt.timedelta(days=6.5), work_dir=tmp_path / "w2", min_jobs=1, detect=english)
+                now=NOW + dt.timedelta(days=1), work_dir=tmp_path / "w2", min_jobs=1, detect=english)
     assert store.current(target) == before
+
+
+def test_refresh_restarts_the_window_after_a_long_outage(tmp_path):
+    target = store.DirStore(tmp_path / "store")
+    run(target, Feed([posting(g, 1) for g in "abcd"]), tmp=tmp_path / "w1")
+    later = NOW + dt.timedelta(days=10)
+    summary = run(target, Feed([posting("n", -9.9), posting("a", 1)]), now=later, tmp=tmp_path / "w2")
+    assert summary["jobs"] == 1 and summary["dropped"] == 4
+    assert store.current(target)["jobs"] == 1
 
 
 def test_prune_keeps_the_newest_versions(tmp_path):

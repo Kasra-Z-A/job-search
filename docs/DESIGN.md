@@ -156,10 +156,14 @@ are added.
 https://jobs.kasra.page searches a rolling window of the last seven days instead
 of the frozen snapshot. The live window is never scored.
 
-- **Refresh** (`job_search.refresh`, twice a day): crawls the feed newest first
+- **Refresh** (`job_search.refresh`, every four hours): crawls the feed newest first
   until a whole page is already known, normalises with the latest ECB rates, embeds
-  only new postings and drops those older than seven days or expired. It refuses to
-  publish a bundle under 1,000 jobs or under half the previous one.
+  only new postings and drops those older than seven days or expired. Each run
+  takes at most 3,000 new postings, so a burst in the feed cannot push it past
+  Lambda's 15-minute limit; the postings it skips leave a gap that ages out. It
+  refuses to publish a bundle under 1,000 jobs or under half of the previous
+  bundle's jobs still in the window, so after a long outage the window starts
+  again from new postings and fills over the following days.
 - **Bundles** (`app.store`) are written to S3 under a version prefix, files first
   and the `current.json` pointer last, keeping four versions; rollback is
   rewriting the pointer.
